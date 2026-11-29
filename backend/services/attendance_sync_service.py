@@ -700,7 +700,7 @@ def normalize_auto_overtime_form_data(form, allow_create_missing_auto=False):
     data["overtime_records"] = normalized_overtime
     return data, data != (form.form_data or {})
 
-def get_onboarding_time_for_contract(employee_id, contract_id, current_cycle_start=None):
+def get_onboarding_time_for_contract(employee_id, contract_id, current_cycle_start=None, *, allowed_contract_ids=None):
     """查找真实填写的上户时刻；缺失时只返回可用于补录的日期和合同。"""
     missing_info = {
         'has_onboarding': False,
@@ -710,6 +710,8 @@ def get_onboarding_time_for_contract(employee_id, contract_id, current_cycle_sta
         'form_id': None,
         'customer_signature_token': None,
     }
+    if allowed_contract_ids is not None and contract_id not in allowed_contract_ids:
+        return missing_info
     try:
         contract = BaseContract.query.get(contract_id)
         contract_ids = [contract_id]
@@ -719,7 +721,13 @@ def get_onboarding_time_for_contract(employee_id, contract_id, current_cycle_sta
                 BaseContract.service_personnel_id == employee_id,
                 BaseContract.status.in_(['active', 'pending', 'terminated', 'finished', 'completed'])
             )
-            if contract.family_id:
+            if allowed_contract_ids is not None:
+                query = query.filter(BaseContract.id.in_(allowed_contract_ids))
+                if contract.customer_id is not None:
+                    query = query.filter(BaseContract.customer_id == contract.customer_id)
+                else:
+                    query = query.filter(BaseContract.id == contract_id)
+            elif contract.family_id:
                 query = query.filter(BaseContract.family_id == contract.family_id)
             elif contract.customer_name:
                 query = query.filter(BaseContract.customer_name == contract.customer_name)

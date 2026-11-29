@@ -531,10 +531,8 @@ const AttendanceFillPageContent = ({ mode = 'employee' }) => {
         const returnMonth = selectedMonth || formData?.actual_month || formData?.month || urlParams.month;
         const returnContractId = selectedContractId || formData?.contract_id || urlParams.contractId;
         if (isCustomerMode) {
-            const searchParams = new URLSearchParams(location.search);
-            searchParams.set('year', year.toString());
-            searchParams.set('month', month.toString());
-            if (nextContractId) searchParams.set('contractId', nextContractId);
+            if (!targetSignatureToken) return;
+            const searchParams = new URLSearchParams();
 
             if (returnYear && returnMonth) {
                 searchParams.set('returnYear', returnYear.toString());
@@ -543,9 +541,7 @@ const AttendanceFillPageContent = ({ mode = 'employee' }) => {
                 if (realToken) searchParams.set('returnSignatureToken', realToken);
             }
 
-            const targetPath = targetSignatureToken
-                ? location.pathname.replace(realToken, targetSignatureToken)
-                : location.pathname;
+            const targetPath = location.pathname.replace(realToken, targetSignatureToken);
             navigate(`${targetPath}?${searchParams.toString()}`);
             return;
         }
@@ -987,13 +983,14 @@ const AttendanceFillPageContent = ({ mode = 'employee' }) => {
                 : `/attendance-forms/by-token/${realToken}`;  // 员工填写模式或管理员查看模式
 
             if (isCustomerMode) {
+                // 客户签署页的目标由令牌确定，切换签署链接时不能带入上一张表的月份。
                 const params = new URLSearchParams();
-                if (year && month) {
-                    params.set('year', year);
-                    params.set('month', month);
+                if (urlParams.year && urlParams.month) {
+                    params.set('year', urlParams.year);
+                    params.set('month', urlParams.month);
                 }
-                if (contractId) {
-                    params.set('contractId', contractId);
+                if (urlParams.contractId) {
+                    params.set('contractId', urlParams.contractId);
                 }
                 const query = params.toString();
                 if (query) endpoint += `?${query}`;
@@ -2636,7 +2633,9 @@ const AttendanceFillPageContent = ({ mode = 'employee' }) => {
                                                             {detailNote}
                                                         </span>
                                                     )}
-                                                    {onboardingAttendanceLink && !(isCustomerMode && onboardingAttendanceLink.needsOnboardingTime) && (
+                                                    {onboardingAttendanceLink && (!isCustomerMode || (
+                                                        onboardingAttendanceLink.signatureToken && !onboardingAttendanceLink.needsOnboardingTime
+                                                    )) && (
                                                         <button
                                                             type="button"
                                                             onClick={(event) => {

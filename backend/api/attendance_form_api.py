@@ -1131,7 +1131,7 @@ def has_following_contract(contract):
     return False
 
 
-def filter_contracts_for_cycle(employee_id, cycle_start, cycle_end):
+def filter_contracts_for_cycle(employee_id, cycle_start, cycle_end, *, allowed_contract_ids=None):
     """
     统一的合同过滤函数：查找指定周期内有效的合同
     
@@ -1151,11 +1151,14 @@ def filter_contracts_for_cycle(employee_id, cycle_start, cycle_end):
     
     # 先查询所有可能的合同（start_date <= cycle_end）
     # 注意：这里使用 start_date 是为了获取所有可能的合同，后面会根据 actual_onboarding_date 再过滤
-    all_contracts = BaseContract.query.filter(
+    query = BaseContract.query.filter(
         BaseContract.service_personnel_id == employee_id,
         BaseContract.status.in_(['active', 'pending', 'terminated', 'finished', 'completed']),
         BaseContract.start_date <= cycle_end
-    ).order_by(BaseContract.start_date.desc()).all()
+    )
+    if allowed_contract_ids is not None:
+        query = query.filter(BaseContract.id.in_(allowed_contract_ids))
+    all_contracts = query.order_by(BaseContract.start_date.desc()).all()
     
     current_app.logger.info(f"[DEBUG] filter_contracts_for_cycle: employee_id={employee_id}, cycle={cycle_start} ~ {cycle_end}")
     current_app.logger.info(f"[DEBUG] 查询到 {len(all_contracts)} 个候选合同")
@@ -1277,7 +1280,9 @@ def find_consecutive_contracts(employee_id, cycle_start, cycle_end):
     return primary_contract, effective_start, effective_end
 
 
-def resolve_effective_attendance_window_for_contract(employee_id, cycle_start, cycle_end, target_contract):
+def resolve_effective_attendance_window_for_contract(
+    employee_id, cycle_start, cycle_end, target_contract, *, allowed_contract_ids=None
+):
     """
     按指定合同归属的同一客户/家庭，合并当前考勤周期内的服务区间。
 
@@ -1291,12 +1296,24 @@ def resolve_effective_attendance_window_for_contract(employee_id, cycle_start, c
         cycle_end = cycle_end.date()
 
     if not target_contract:
+        if allowed_contract_ids is not None:
+            return None, None
         _, effective_start, effective_end = find_consecutive_contracts(employee_id, cycle_start, cycle_end)
         return effective_start, effective_end
+    if allowed_contract_ids is not None and target_contract.id not in allowed_contract_ids:
+        return None, None
 
-    employee_contracts = filter_contracts_for_cycle(employee_id, cycle_start, cycle_end)
+    employee_contracts = filter_contracts_for_cycle(
+        employee_id, cycle_start, cycle_end, allowed_contract_ids=allowed_contract_ids
+    )
 
-    if target_contract.family_id:
+    if allowed_contract_ids is not None:
+        family_contracts = [
+            contract for contract in employee_contracts
+            if target_contract.customer_id is not None
+            and contract.customer_id == target_contract.customer_id
+        ]
+    elif target_contract.family_id:
         family_contracts = [c for c in employee_contracts if c.family_id == target_contract.family_id]
     elif target_contract.customer_name:
         family_contracts = [c for c in employee_contracts if c.customer_name == target_contract.customer_name]
@@ -2384,88 +2401,71 @@ def update_attendance_form_status_admin(form_id):
         current_app.logger.error(f"修改考勤表状态失败: {e}", exc_info=True)
         return jsonify({"error": "服务器内部错误"}), 500
 
+def attendance_sign_context_matches(form, params):
+    """附带的合同及年月用于核对签署链接，不参与选择考勤表。"""
+    for key in ('contractId', 'contract_id'):
+        if params.get(key) and str(params[key]) != str(form.contract_id):
+            return False
+    cycle_start = to_date_value(form.cycle_start_date)
+    try:
+        return all(
+            params.get(key) in (None, '') or int(str(params[key])) == expected
+            for key, expected in (('year', cycle_start.year), ('month', cycle_start.month))
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def customer_attendance_signing_payload(form, *, allowed_contract_ids):
+    cycle_start = to_date_value(form.cycle_start_date)
+    cycle_end = to_date_value(form.cycle_end_date)
+    effective_start, effective_end = resolve_effective_attendance_window_for_contract(
+        form.employee_id, cycle_start, cycle_end, form.contract, allowed_contract_ids=allowed_contract_ids
+    )
+    result = form_to_dict(form, effective_start, effective_end, allowed_contract_ids=allowed_contract_ids)
+    result['actual_year'], result['actual_month'] = cycle_start.year, cycle_start.month
+    if effective_end is None and result.get('contract_info'):
+        result['contract_info']['status'] = 'active'
+        result['contract_info']['is_monthly_auto_renew'] = True
+    return result
+
+
 @attendance_form_bp.route('/sign/<signature_token>', methods=['GET'])
 def get_sign_page_data(signature_token):
     """获取客户签署页面数据"""
     try:
         form = AttendanceForm.query.filter_by(customer_signature_token=signature_token).first()
-        if not form:
+        if not form or not form.contract:
             return jsonify({"error": "无效的签署链接"}), 404
-
-        year = request.args.get('year', type=int)
-        month = request.args.get('month', type=int)
-        contract_id_param = request.args.get('contractId', type=str)
-        if year and month:
-            employee_token = str(form.employee_id)
-            with current_app.test_request_context(
-                f"/api/attendance-forms/by-token/{employee_token}",
-                query_string={
-                    "year": year,
-                    "month": month,
-                    "contractId": contract_id_param or str(form.contract_id),
-                },
-            ):
-                return get_attendance_form_by_token(employee_token)
-
-        if contract_id_param and str(form.contract_id) != contract_id_param:
-            corrected_form = AttendanceForm.query.filter(
-                AttendanceForm.contract_id == contract_id_param,
-                AttendanceForm.employee_id == form.employee_id,
-                AttendanceForm.cycle_start_date == form.cycle_start_date,
-            ).first()
-            if corrected_form:
-                if not corrected_form.customer_signature_token:
-                    corrected_form.customer_signature_token = str(uuid.uuid4())
-                    db.session.add(corrected_form)
-                    db.session.commit()
-                current_app.logger.info(
-                    f"签署链接合同不匹配，按 contractId 修正考勤表: "
-                    f"token_form={form.id}, corrected_form={corrected_form.id}, contractId={contract_id_param}"
-                )
-                form = corrected_form
-
+        if not attendance_sign_context_matches(form, request.args):
+            return jsonify({"error": "考勤表与签署链接不匹配，请重新打开对应链接"}), 400
         ensure_confirmed_auto_overtime_for_response(form)
-            
-        # 调用 find_consecutive_contracts 获取合并后的日期范围
-        try:
-            from datetime import datetime
-            cycle_start = form.cycle_start_date.date() if isinstance(form.cycle_start_date, datetime) else form.cycle_start_date
-            cycle_end = form.cycle_end_date.date() if isinstance(form.cycle_end_date, datetime) else form.cycle_end_date
-            
-            _, effective_start, effective_end = find_consecutive_contracts(
-                form.employee_id,
-                cycle_start,
-                cycle_end
-            )
-        except Exception:
-            _, effective_start, effective_end = find_consecutive_contracts(
-                form.employee_id,
-                form.cycle_start_date,
-                form.cycle_end_date
-            )
-
-        result = form_to_dict(form, effective_start, effective_end)
-        if effective_end is None and result.get('contract_info'):
-            result['contract_info']['status'] = 'active'
-            result['contract_info']['is_monthly_auto_renew'] = True
-
-        return jsonify(result)
+        return jsonify(customer_attendance_signing_payload(form, allowed_contract_ids={form.contract_id}))
     except Exception as e:
         current_app.logger.error(f"获取签署页面失败: {e}", exc_info=True)
         return jsonify({"error": "服务器内部错误"}), 500
 
 @attendance_form_bp.route('/sign/<signature_token>', methods=['POST'])
-def submit_customer_signature(signature_token):
+def submit_customer_signature(signature_token, *, allowed_contract_ids=None):
     """提交客户签名"""
     try:
         form = AttendanceForm.query.filter_by(customer_signature_token=signature_token).first()
-        if not form:
+        if not form or not form.contract:
             return jsonify({"error": "无效的签署链接"}), 404
-            
+        if allowed_contract_ids is None:
+            allowed_contract_ids = {form.contract_id}
+        if form.contract_id not in allowed_contract_ids:
+            return jsonify({"error": "无效的签署链接"}), 404
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "缺少签名数据"}), 400
+        if not attendance_sign_context_matches(form, request.args) or not attendance_sign_context_matches(form, data):
+            return jsonify({"error": "考勤表与签署链接不匹配，请重新打开对应链接"}), 400
+
         if form.status == 'customer_signed' or form.status == 'synced':
              return jsonify({"error": "考勤表已签署"}), 400
 
-        data = request.get_json()
         signature_data = data.get('signature_data')
         
         if not signature_data:
@@ -2489,23 +2489,7 @@ def submit_customer_signature(signature_token):
             current_app.logger.error(f"同步考勤记录失败: {sync_error}", exc_info=True)
             # 注意：这里我们记录错误但不阻断返回，因为签署已经成功
             
-        try:
-            cycle_start = form.cycle_start_date.date() if isinstance(form.cycle_start_date, datetime) else form.cycle_start_date
-            cycle_end = form.cycle_end_date.date() if isinstance(form.cycle_end_date, datetime) else form.cycle_end_date
-            
-            _, effective_start, effective_end = find_consecutive_contracts(
-                form.employee_id,
-                cycle_start,
-                cycle_end
-            )
-        except Exception:
-            _, effective_start, effective_end = find_consecutive_contracts(form.employee_id, form.cycle_start_date, form.cycle_end_date)
-            
-        result = form_to_dict(form, effective_start, effective_end)
-        if effective_end is None and result.get('contract_info'):
-            result['contract_info']['status'] = 'active'
-            result['contract_info']['is_monthly_auto_renew'] = True
-
+        result = customer_attendance_signing_payload(form, allowed_contract_ids=allowed_contract_ids)
         return jsonify({"message": "签署成功", "form": result})
         
     except Exception as e:
@@ -2610,12 +2594,13 @@ def check_previous_month_out_of_beijing(employee_id, contract_id, current_cycle_
         }
 
 
-def get_onboarding_time_info(employee_id, contract_id, current_cycle_start):
+def get_onboarding_time_info(employee_id, contract_id, current_cycle_start, *, allowed_contract_ids=None):
     """与考勤同步共用上户来源；缺少时刻时保留补录所需的日期和合同。"""
     return get_onboarding_time_for_contract(
         employee_id,
         contract_id,
         current_cycle_start=current_cycle_start,
+        allowed_contract_ids=allowed_contract_ids,
     )
 
 
@@ -2645,6 +2630,8 @@ def form_to_dict(
     form,
     effective_start_date=None,
     effective_end_date=_EFFECTIVE_END_UNSET,
+    *,
+    allowed_contract_ids=None,
 ):
     # 生成客户签署链接
     client_sign_url = None
@@ -2679,18 +2666,23 @@ def form_to_dict(
     family_customers = []
     if form.contract and form.contract.family_id:
         # 查找同一家庭的所有合同
-        family_contracts = BaseContract.query.filter_by(
+        family_query = BaseContract.query.filter_by(
             service_personnel_id=form.employee_id,
-            family_id=form.contract.family_id
+            family_id=form.contract.family_id,
         ).filter(
             BaseContract.status.in_(['active', 'pending', 'terminated', 'finished', 'completed']),
             BaseContract.start_date <= form.cycle_end_date,
-            BaseContract.end_date >= form.cycle_start_date
-        ).all()
-        
+            BaseContract.end_date >= form.cycle_start_date,
+        )
+        if allowed_contract_ids is not None:
+            family_query = family_query.filter(
+                BaseContract.id.in_(allowed_contract_ids),
+                BaseContract.customer_id == form.contract.customer_id,
+            )
+
         # 收集所有客户名称（去重）
         customer_names_seen = set()
-        for contract in family_contracts:
+        for contract in family_query.all():
             if contract.customer_name and contract.customer_name not in customer_names_seen:
                 family_customers.append({
                     "name": contract.customer_name,
@@ -2716,6 +2708,7 @@ def form_to_dict(
     raw_form_data = form.form_data or {}
     use_display_form_data = form.status in ('employee_confirmed', 'customer_signed', 'synced')
     response_form_data = display_form_data if use_display_form_data else raw_form_data
+    onboarding_scope = {'allowed_contract_ids': allowed_contract_ids} if allowed_contract_ids is not None else {}
 
     return {
         "id": str(form.id),
@@ -2729,7 +2722,7 @@ def form_to_dict(
         "raw_form_data": raw_form_data,
         "display_form_data": display_form_data,
         "status": form.status,
-        "employee_access_token": form.employee_access_token,
+        **({"employee_access_token": form.employee_access_token} if allowed_contract_ids is None else {}),
         "customer_signature_token": form.customer_signature_token,
         "client_sign_url": client_sign_url,  # 添加客户签署链接
         "customer_signed_at": form.customer_signed_at.isoformat() if form.customer_signed_at else None,
@@ -2808,7 +2801,8 @@ def form_to_dict(
         "onboarding_time_info": get_onboarding_time_info(
             form.employee_id,
             form.contract_id,
-            form.cycle_start_date
+            form.cycle_start_date,
+            **onboarding_scope,
         ) if form.cycle_start_date else None
     }
 

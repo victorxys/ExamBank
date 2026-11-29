@@ -277,22 +277,14 @@ Page({
   },
 
   goOnboardingAttendance(event) {
-    const { year, month, contractId, contractid, signatureToken, signaturetoken } = event.currentTarget.dataset;
-    const targetYear = Number(year);
-    const targetMonth = Number(month);
-    if (!targetYear || !targetMonth || !this.data.token) return;
-    const targetContractId = contractId || contractid || (this.data.form && this.data.form.contract_id);
-    const targetToken = signatureToken || signaturetoken || this.data.token;
+    const { signatureToken, signaturetoken } = event.currentTarget.dataset;
+    const targetToken = signatureToken || signaturetoken;
+    if (!targetToken || !this.data.token) return;
     const currentForm = this.data.form || {};
     const currentYear = this.data.selectedYear || currentForm.actual_year || currentForm.year;
     const currentMonth = this.data.selectedMonth || currentForm.actual_month || currentForm.month;
     const currentContractId = this.data.contractId || currentForm.contract_id || '';
-    const params = [
-      `token=${encodeURIComponent(targetToken)}`,
-      `year=${targetYear}`,
-      `month=${targetMonth}`
-    ];
-    if (targetContractId) params.push(`contractId=${encodeURIComponent(targetContractId)}`);
+    const params = [`token=${encodeURIComponent(targetToken)}`];
     if (currentYear && currentMonth) {
       params.push(`returnYear=${encodeURIComponent(currentYear)}`);
       params.push(`returnMonth=${encodeURIComponent(currentMonth)}`);
