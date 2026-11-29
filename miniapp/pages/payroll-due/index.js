@@ -163,7 +163,7 @@ Page({
         if (res.confirm) {
           try {
             wx.showLoading({ title: '确认中' });
-            const result = await api.confirmCustomerPayroll(this.data.payroll.id);
+            const result = await api.confirmCustomerPayroll(this.data.payroll.id, this.data.shareToken);
             this.setData({
               payroll: result.payroll ? buildView(result.payroll) : this.data.payroll
             });

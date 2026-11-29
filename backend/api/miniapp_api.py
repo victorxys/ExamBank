@@ -11,7 +11,7 @@ from urllib.parse import urljoin
 
 import requests
 from dateutil.relativedelta import relativedelta
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, has_request_context, jsonify, request
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import joinedload
 from sqlalchemy.orm.attributes import flag_modified
@@ -42,6 +42,8 @@ from backend.models import (
 )
 from backend.api.attendance_form_api import (
     _reconcile_signed_attendance_form_status,
+    attendance_sign_context_matches,
+    customer_attendance_signing_payload,
     filter_contracts_for_cycle,
     find_consecutive_contracts,
     form_to_dict,
@@ -774,18 +776,29 @@ def _bind_staff_openid(user_id, openid, unionid=None, phone_number=None, bind_me
     return account
 
 
-def _get_active_debug_access(openid, role=None):
+def _get_active_debug_access(openid):
     openid = _normalize_openid(openid)
     if not openid:
         return None
-    query = MiniappDebugAccess.query.filter(
-        MiniappDebugAccess.debugger_openid == openid,
-        MiniappDebugAccess.enabled.is_(True),
-        MiniappDebugAccess.expires_at > _now(),
+    # 同一请求内使用同一授权状态，避免授权到期时混用临时身份和正式权限。
+    cache = request.environ.setdefault("examdb.miniapp.debug_access", {}) if has_request_context() else {}
+    if openid not in cache:
+        cache[openid] = MiniappDebugAccess.query.filter(
+            MiniappDebugAccess.debugger_openid == openid,
+            MiniappDebugAccess.enabled.is_(True),
+            MiniappDebugAccess.expires_at > _now(),
+        ).order_by(MiniappDebugAccess.expires_at.desc(), MiniappDebugAccess.created_at.desc()).first()
+    return cache[openid]
+
+
+def _customer_debug_allows_contract(debug_access, contract):
+    if not debug_access:
+        return True
+    return (
+        debug_access.role == "customer"
+        and contract is not None
+        and contract.customer_id == debug_access.target_id
     )
-    if role:
-        query = query.filter(MiniappDebugAccess.role == role)
-    return query.order_by(MiniappDebugAccess.expires_at.desc(), MiniappDebugAccess.created_at.desc()).first()
 
 
 def _touch_debug_access(account):
@@ -801,6 +814,8 @@ def _bind_customer_openid(customer_id, openid, unionid=None, phone_number=None, 
 
     account = CustomerWechatAccount.query.filter_by(mini_openid=openid).first()
     if account:
+        if bind_method == "contract_sign" and account.customer_id != customer_id:
+            return account
         account.customer_id = customer_id
         account.unionid = unionid or account.unionid
         account.phone_number = phone_number or account.phone_number
@@ -1003,7 +1018,7 @@ def _contract_summary(contract, include_customer_token=False, include_employee_t
     return data
 
 
-def _contract_detail(contract, include_payrolls=False):
+def _contract_detail(contract, include_payrolls=False, *, allowed_contract_ids=None):
     data = _contract_summary(contract)
     customer_sig = ContractSignature.query.filter_by(contract_id=contract.id, signature_type="customer").first()
     employee_sig = ContractSignature.query.filter_by(contract_id=contract.id, signature_type="employee").first()
@@ -1018,7 +1033,10 @@ def _contract_detail(contract, include_payrolls=False):
         .order_by(AttendanceForm.cycle_start_date.desc())
         .all()
     )
-    payrolls = _customer_payrolls_for_contract_detail(contract) if include_payrolls else []
+    payrolls = (
+        _customer_payrolls_for_contract_detail(contract, allowed_contract_ids=allowed_contract_ids)
+        if include_payrolls else []
+    )
     exit_summary = _latest_exit_summary(contract.id)
     data.update(
         {
@@ -1030,8 +1048,12 @@ def _contract_detail(contract, include_payrolls=False):
             "employee_signature_url": f"/api/contracts/signatures/{employee_sig.id}/image" if employee_sig else None,
             "evaluation_count": len(evaluations),
             "evaluations": [_evaluation_payload(evaluation) for evaluation in evaluations],
-            "attendance_forms": [_attendance_summary(form) for form in attendance_forms],
-            "payrolls": [_customer_payroll_display_payload(payroll) for payroll in payrolls],
+            "attendance_forms": [
+                _attendance_summary(form, allowed_contract_ids=allowed_contract_ids) for form in attendance_forms
+            ],
+            "payrolls": [
+                _customer_payroll_display_payload(payroll, allowed_contract_ids=allowed_contract_ids) for payroll in payrolls
+            ],
             "has_exit_summary": bool(exit_summary),
             "exit_summary": _exit_summary_payload(exit_summary) if exit_summary else None,
         }
@@ -1285,11 +1307,17 @@ def _ensure_payroll_customer_share_token(payroll):
             return token
 
 
-def _same_service_contract(left, right):
+def _same_service_contract(left, right, *, customer_scoped=False):
     if not left or not right:
         return False
-    if str(left.id) == str(right.id):
+    if left.id == right.id:
         return True
+    if customer_scoped:
+        return (
+            left.customer_id is not None
+            and left.customer_id == right.customer_id
+            and left.service_personnel_id == right.service_personnel_id
+        )
     if left.family_id and right.family_id:
         return left.family_id == right.family_id
     left_customer_name = (left.customer_name or "").strip()
@@ -1323,14 +1351,27 @@ def _has_signed_related_attendance_form(form, candidate_forms):
             continue
         if not _attendance_forms_overlap(form, candidate):
             continue
-        if _same_service_contract(form.contract, candidate.contract):
+        if _same_service_contract(form.contract, candidate.contract, customer_scoped=True):
             return True
     return False
 
 
-def _related_contract_ids_for_contract(contract):
-    if not contract or not contract.service_personnel_id:
-        return [contract.id] if contract else []
+def _related_contract_ids_for_contract(contract, *, allowed_contract_ids=None):
+    if not contract or (allowed_contract_ids is not None and contract.id not in allowed_contract_ids):
+        return []
+    if not contract.service_personnel_id:
+        return [contract.id]
+
+    if allowed_contract_ids is not None:
+        if contract.customer_id is None:
+            return [contract.id]
+        return [
+            contract_id for (contract_id,) in db.session.query(BaseContract.id).filter(
+                BaseContract.id.in_(allowed_contract_ids),
+                BaseContract.customer_id == contract.customer_id,
+                BaseContract.service_personnel_id == contract.service_personnel_id,
+            ).all()
+        ]
 
     filters = []
     if contract.family_id:
@@ -1342,38 +1383,40 @@ def _related_contract_ids_for_contract(contract):
     if not filters:
         return [contract.id]
 
-    contracts = BaseContract.query.filter(
+    query = BaseContract.query.filter(
         BaseContract.service_personnel_id == contract.service_personnel_id,
         or_(*filters),
-    ).all()
-    ids = {item.id for item in contracts if _same_service_contract(contract, item)}
+    )
+    ids = {item.id for item in query.all() if _same_service_contract(contract, item)}
     ids.add(contract.id)
     return list(ids)
 
 
-def _find_payroll_attendance_form(payroll, contract_id=None, year=None, month=None):
-    if not payroll:
+def _find_payroll_attendance_form(payroll, *, allowed_contract_ids=None):
+    if not payroll or (allowed_contract_ids is not None and payroll.contract_id not in allowed_contract_ids):
         return None
     contract = payroll.contract or db.session.get(BaseContract, payroll.contract_id)
-    if contract_id:
-        scoped_contract = db.session.get(BaseContract, contract_id)
-        if scoped_contract and _same_service_contract(contract, scoped_contract):
-            contract = scoped_contract
+    customer_scoped = allowed_contract_ids is not None
     if not contract or not contract.service_personnel_id:
         return None
-    cycle_start = date(year, month, 1) if year and month else _date_part(payroll.cycle_start_date)
+    cycle_start = _date_part(payroll.cycle_start_date)
     if not cycle_start:
         return None
     cycle_start_dt = _as_midnight(cycle_start)
-    next_cycle_start_dt = cycle_start_dt + relativedelta(months=1)
+    cycle_end = _date_part(payroll.cycle_end_date)
+    cycle_end_exclusive = (
+        _as_midnight(cycle_end + timedelta(days=1))
+        if cycle_end else cycle_start_dt + relativedelta(months=1)
+    )
+    query = AttendanceForm.query.options(joinedload(AttendanceForm.contract)).filter(
+        AttendanceForm.employee_id == contract.service_personnel_id,
+        AttendanceForm.cycle_start_date < cycle_end_exclusive,
+        AttendanceForm.cycle_end_date >= cycle_start_dt,
+    )
+    if customer_scoped:
+        query = query.filter(AttendanceForm.contract_id.in_(allowed_contract_ids))
     candidate_forms = (
-        AttendanceForm.query.options(joinedload(AttendanceForm.contract))
-        .filter(
-            AttendanceForm.employee_id == contract.service_personnel_id,
-            AttendanceForm.cycle_start_date < next_cycle_start_dt,
-            AttendanceForm.cycle_end_date >= cycle_start_dt,
-        )
-        .order_by(
+        query.order_by(
             db.case((AttendanceForm.status.in_(("customer_signed", "synced")), 0), else_=1),
             AttendanceForm.customer_signed_at.desc().nullslast(),
             AttendanceForm.updated_at.desc().nullslast(),
@@ -1381,7 +1424,10 @@ def _find_payroll_attendance_form(payroll, contract_id=None, year=None, month=No
         )
         .all()
     )
-    matching_forms = [form for form in candidate_forms if _same_service_contract(contract, form.contract)]
+    matching_forms = [
+        form for form in candidate_forms
+        if _same_service_contract(contract, form.contract, customer_scoped=customer_scoped)
+    ]
     signed_forms = [form for form in matching_forms if form.status in ("customer_signed", "synced")]
     exact_signed_form = next((form for form in signed_forms if str(form.contract_id) == str(contract.id)), None)
     if exact_signed_form:
@@ -1411,12 +1457,15 @@ def _find_payroll_attendance_form(payroll, contract_id=None, year=None, month=No
     return covering_form or (matching_forms[0] if matching_forms else None)
 
 
-def _payroll_payload(payroll, contract_id=None, year=None, month=None):
+def _payroll_payload(payroll, *, allowed_contract_ids=None):
     contract = payroll.contract if payroll else None
     employee = contract.service_personnel if contract else None
     details = payroll.calculation_details or {}
-    attendance_form = _find_payroll_attendance_form(payroll, contract_id=contract_id, year=year, month=month)
-    attendance_stats = _attendance_record_stats(attendance_form) if attendance_form else None
+    attendance_form = _find_payroll_attendance_form(payroll, allowed_contract_ids=allowed_contract_ids)
+    attendance_stats = (
+        _attendance_record_stats(attendance_form, customer_scoped=allowed_contract_ids is not None)
+        if attendance_form else None
+    )
 
     base_salary = _decimal_value(details.get("level") or (contract.employee_level if contract else 0))
     salary_days = _decimal_value(details.get("salary_days") or 26)
@@ -1562,18 +1611,13 @@ def _estimated_payroll_payload(contract, year, month):
     }
 
 
-def _customer_payroll_display_payload(payroll, contract_id=None, year=None, month=None):
-    display_year = year or payroll.year
-    display_month = month or payroll.month
-    if _payroll_ready_for_customer_confirmation(payroll, contract_id=contract_id, year=display_year, month=display_month):
-        return _payroll_payload(payroll, contract_id=contract_id, year=display_year, month=display_month)
+def _customer_payroll_display_payload(payroll, *, allowed_contract_ids=None):
+    if _payroll_ready_for_customer_confirmation(payroll, allowed_contract_ids=allowed_contract_ids):
+        return _payroll_payload(payroll, allowed_contract_ids=allowed_contract_ids)
 
-    estimate_contract = db.session.get(BaseContract, contract_id) if contract_id else payroll.contract
-    if estimate_contract and payroll.contract and not _same_service_contract(payroll.contract, estimate_contract):
-        estimate_contract = payroll.contract
-    payload = _estimated_payroll_payload(estimate_contract, display_year, display_month)
+    payload = _estimated_payroll_payload(payroll.contract, payroll.year, payroll.month)
     if not payload:
-        return _payroll_payload(payroll, contract_id=contract_id, year=display_year, month=display_month)
+        return _payroll_payload(payroll, allowed_contract_ids=allowed_contract_ids)
 
     payload["id"] = str(payroll.id)
     payload["customer_confirmed"] = bool(getattr(payroll, "customer_confirmed_at", None))
@@ -1621,16 +1665,31 @@ def _customer_payroll_query(contract_ids, contract_id=None):
     return query
 
 
+def _find_customer_shared_payroll(share_token, openid, *, payroll_id=None):
+    query = EmployeePayroll.query.options(
+        joinedload(EmployeePayroll.contract).joinedload(BaseContract.service_personnel),
+        joinedload(EmployeePayroll.contract).joinedload(BaseContract.customer),
+    ).filter(
+        EmployeePayroll.customer_share_token == share_token,
+        EmployeePayroll.is_substitute_payroll.is_(False),
+    )
+    if payroll_id is not None:
+        query = query.filter(EmployeePayroll.id == payroll_id)
+    payroll = query.first()
+    if not payroll or not payroll.contract:
+        return None
+    if not _customer_debug_allows_contract(_get_active_debug_access(openid), payroll.contract):
+        return None
+    return payroll
+
+
 def _customer_payroll_contract_scope(contract_ids, contract_id=None):
     if not contract_id:
         return contract_ids
+    if contract_id not in contract_ids:
+        return []
     contract = db.session.get(BaseContract, contract_id)
-    if not contract:
-        return contract_ids
-    scope_ids = set(contract_ids or [])
-    related_ids = set(_related_contract_ids_for_contract(contract))
-    scoped_ids = scope_ids.intersection(related_ids) if scope_ids else related_ids
-    return list(scoped_ids or {contract_id})
+    return _related_contract_ids_for_contract(contract, allowed_contract_ids=contract_ids)
 
 
 def _customer_payrolls_for_contracts(contract_ids, contract_id=None, only_unconfirmed=False):
@@ -1643,10 +1702,10 @@ def _customer_payrolls_for_contracts(contract_ids, contract_id=None, only_unconf
     return query.order_by(EmployeePayroll.cycle_start_date.desc()).all()
 
 
-def _customer_payrolls_for_contract_detail(contract):
+def _customer_payrolls_for_contract_detail(contract, *, allowed_contract_ids=None):
     if not contract:
         return []
-    contract_ids = _related_contract_ids_for_contract(contract)
+    contract_ids = _related_contract_ids_for_contract(contract, allowed_contract_ids=allowed_contract_ids)
     current_month_start = date.today().replace(day=1)
     next_month_start = current_month_start + relativedelta(months=1)
     return (
@@ -1657,15 +1716,8 @@ def _customer_payrolls_for_contract_detail(contract):
     )
 
 
-def _related_contract_ids_for_contracts(contracts):
-    ids = set()
-    for contract in contracts or []:
-        ids.update(_related_contract_ids_for_contract(contract))
-    return list(ids)
-
-
-def _payroll_ready_for_customer_confirmation(payroll, contract_id=None, year=None, month=None):
-    form = _find_payroll_attendance_form(payroll, contract_id=contract_id, year=year, month=month)
+def _payroll_ready_for_customer_confirmation(payroll, *, allowed_contract_ids=None):
+    form = _find_payroll_attendance_form(payroll, allowed_contract_ids=allowed_contract_ids)
     return bool(form and form.status in ("customer_signed", "synced"))
 
 
@@ -1838,10 +1890,15 @@ def _attendance_preview(form, payload=None):
     }
 
 
-def _attendance_record_stats(form):
+def _attendance_record_stats(form, *, customer_scoped=False):
     record = form.attendance_record
+    if customer_scoped and record and record.contract_id != form.contract_id:
+        record = None
     if not record:
-        record = AttendanceRecord.query.filter_by(attendance_form_id=form.id).first()
+        query = AttendanceRecord.query.filter_by(attendance_form_id=form.id)
+        if customer_scoped:
+            query = query.filter_by(contract_id=form.contract_id)
+        record = query.first()
     if not record:
         record = AttendanceRecord.query.filter_by(
             contract_id=form.contract_id,
@@ -1888,7 +1945,7 @@ def _contract_attendance_start(contract):
     return _date_only(contract.start_date)
 
 
-def _attendance_fill_window(form):
+def _attendance_fill_window(form, *, allowed_contract_ids=None):
     cycle_start = _date_only(form.cycle_start_date)
     cycle_end = _date_only(form.cycle_end_date)
     contract = form.contract
@@ -1901,6 +1958,7 @@ def _attendance_fill_window(form):
         cycle_start,
         cycle_end,
         contract,
+        allowed_contract_ids=allowed_contract_ids,
     )
     start = effective_start or _contract_attendance_start(contract) or cycle_start
     end = (
@@ -1913,17 +1971,22 @@ def _attendance_fill_window(form):
     return start, end
 
 
-def _attendance_summary(form):
+def _attendance_summary(form, *, allowed_contract_ids=None):
     contract = form.contract
     employee = contract.service_personnel if contract else None
     cycle_start = _date_only(form.cycle_start_date)
     cycle_end = _date_only(form.cycle_end_date)
-    attendance_start, attendance_end = _attendance_fill_window(form)
+    attendance_start, attendance_end = _attendance_fill_window(form, allowed_contract_ids=allowed_contract_ids)
     payload = None
     normalized_payload = {}
     if cycle_start and cycle_end:
-        _, effective_start, effective_end = find_consecutive_contracts(form.employee_id, cycle_start, cycle_end)
-        payload = form_to_dict(form, effective_start, effective_end)
+        if allowed_contract_ids is None:
+            _, effective_start, effective_end = find_consecutive_contracts(form.employee_id, cycle_start, cycle_end)
+        else:
+            effective_start, effective_end = resolve_effective_attendance_window_for_contract(
+                form.employee_id, cycle_start, cycle_end, contract, allowed_contract_ids=allowed_contract_ids
+            )
+        payload = form_to_dict(form, effective_start, effective_end, allowed_contract_ids=allowed_contract_ids)
         if effective_end is None and payload.get("contract_info"):
             payload["contract_info"]["status"] = "active"
             payload["contract_info"]["is_monthly_auto_renew"] = True
@@ -1934,7 +1997,7 @@ def _attendance_summary(form):
     overtime_records = form_data.get("overtime_records", []) or []
     paid_leave_records = form_data.get("paid_leave_records", []) or []
     preview_stats = _attendance_preview(form, normalized_payload)
-    record_stats = _attendance_record_stats(form)
+    record_stats = _attendance_record_stats(form, customer_scoped=allowed_contract_ids is not None)
     return {
         "id": str(form.id),
         "contract_id": str(form.contract_id),
@@ -2016,19 +2079,25 @@ def _ensure_customer_account():
     return account, None
 
 
-def _get_contract_accesses(openid=None):
+def _get_contract_accesses(openid=None, contract_id=None):
     openid = _normalize_openid(openid) or _get_openid_from_request()
-    if not openid:
+    if not openid or _get_active_debug_access(openid):
         return []
-    debug_access = _get_active_debug_access(openid)
-    if debug_access and debug_access.role != "customer":
-        return []
-    return MiniappContractAccess.query.filter_by(mini_openid=openid).all()
+    # 评价曾支持直接打开，旧评价记录本身不能作为合同授权凭据。
+    query = MiniappContractAccess.query.filter(
+        MiniappContractAccess.mini_openid == openid,
+        MiniappContractAccess.relation_type != "evaluation_submitter",
+    )
+    if contract_id is not None:
+        query = query.filter_by(contract_id=contract_id)
+    return query.all()
 
 
 def _grant_contract_access(contract, openid, relation_type, source_token=None, verified_phone=None):
     openid = _normalize_openid(openid)
-    if not contract or not getattr(contract, "id", None) or not openid:
+    if not contract or not getattr(contract, "id", None) or not openid or _get_active_debug_access(openid):
+        return None
+    if _get_account(openid):
         return None
 
     access = MiniappContractAccess.query.filter_by(
@@ -2057,62 +2126,26 @@ def _contract_access_ids(openid=None):
 
 
 def _openid_has_contract_access(contract_id, openid=None):
-    openid = _normalize_openid(openid) or _get_openid_from_request()
-    if not openid or not contract_id:
-        return False
-    return (
-        MiniappContractAccess.query.filter_by(
-            mini_openid=openid,
-            contract_id=contract_id,
-        ).first()
-        is not None
-    )
+    return bool(contract_id and _get_contract_accesses(openid, contract_id=contract_id))
 
 
-def _dedupe_contracts(contracts):
-    seen = set()
-    result = []
-    for contract in contracts:
-        if not contract or contract.id in seen:
-            continue
-        seen.add(contract.id)
-        result.append(contract)
-    return result
-
-
-def _contracts_for_customer_openid(openid=None, customer_id=None):
-    openid = _normalize_openid(openid) or _get_openid_from_request()
-    contracts = []
-
-    if customer_id:
-        contracts.extend(_customer_contract_query(customer_id).all())
-
-    access_ids = _contract_access_ids(openid)
-    if access_ids:
-        contracts.extend(
-            BaseContract.query.options(
-                joinedload(BaseContract.customer),
-                joinedload(BaseContract.service_personnel),
-            ).filter(BaseContract.id.in_(access_ids)).all()
-        )
-
-    return _dedupe_contracts(contracts)
-
-
-def _contract_visible_to_customer_openid(contract_id, openid=None, customer_id=None):
-    openid = _normalize_openid(openid) or _get_openid_from_request()
+def _customer_visible_contract_query(openid, customer_id):
     query = BaseContract.query.options(
         joinedload(BaseContract.customer),
         joinedload(BaseContract.service_personnel),
-    ).filter(BaseContract.id == contract_id)
-    contract = query.first()
-    if not contract:
-        return None
-    if customer_id and contract.customer_id == customer_id:
-        return contract
-    if contract.id in _contract_access_ids(openid):
-        return contract
-    return None
+    )
+    # 正式绑定和临时客户身份都只按客户 ID 查询。单合同授权用于未绑定的分享访问者。
+    if customer_id is not None:
+        return query.filter(BaseContract.customer_id == customer_id)
+    return query.filter(BaseContract.id.in_(_contract_access_ids(openid)))
+
+
+def _contracts_for_customer_openid(openid=None, customer_id=None):
+    return _customer_visible_contract_query(openid, customer_id).all()
+
+
+def _contract_visible_to_customer_openid(contract_id, openid=None, customer_id=None):
+    return _customer_visible_contract_query(openid, customer_id).filter(BaseContract.id == contract_id).first()
 
 
 def _customer_account_can_access_contract(account, contract):
@@ -2169,11 +2202,22 @@ def _attendance_sign_auth_state(form, openid=None):
     }
 
 
+def _find_customer_attendance_for_signing(signature_token, openid):
+    form = AttendanceForm.query.options(joinedload(AttendanceForm.contract)).filter_by(
+        customer_signature_token=signature_token
+    ).first()
+    if not form or not form.contract:
+        return None
+    if not _customer_debug_allows_contract(_get_active_debug_access(openid), form.contract):
+        return None
+    return form
+
+
 def _grant_attendance_sign_access(form, openid=None, source_token=None):
     openid = _normalize_openid(openid) or _get_openid_from_request()
     if not openid or not form or not form.contract:
         return None
-    if _get_employee_account(openid):
+    if _get_employee_account(openid) or _get_staff_account(openid):
         return None
     # 考勤确认人可能不是合同签署人，只授权当前考勤对应的这一份合同，
     # 不绑定 CustomerWechatAccount，避免看到该客户名下的其他合同。
@@ -2194,11 +2238,17 @@ def _ensure_employee_account():
     return account, None
 
 
-def _customer_contract_query(customer_id):
-    return BaseContract.query.options(
-        joinedload(BaseContract.customer),
-        joinedload(BaseContract.service_personnel),
-    ).filter(BaseContract.customer_id == customer_id)
+def _customer_contract_view_ids(contract, account):
+    if not contract:
+        return set()
+    if not _customer_account_can_access_contract(account, contract):
+        return {contract.id}
+    return {
+        contract_id for (contract_id,) in db.session.query(BaseContract.id).filter(
+            BaseContract.customer_id == account.customer_id,
+            BaseContract.service_personnel_id == contract.service_personnel_id,
+        ).all()
+    }
 
 
 def _employee_contract_query(employee_id):
@@ -2572,7 +2622,7 @@ def miniapp_login():
         account = _get_account(openid)
         employee_account = _get_employee_account(openid)
         staff_account = _get_staff_account(openid)
-        contract_accesses = [] if active_debug_access else _get_contract_accesses(openid)
+        contract_accesses = _get_contract_accesses(openid) if openid and not account else []
         has_contract_access = bool(contract_accesses)
         roles = []
         if account or has_contract_access:
@@ -2820,16 +2870,14 @@ def miniapp_contract_sign(token):
     if status_code >= 400:
         return response
 
-    contract = customer_contract
-    if openid and contract and contract.customer_id:
-        _grant_contract_access(contract, openid, "contract_signer", source_token=token)
-        _bind_customer_openid(contract.customer_id, openid, bind_method="contract_sign")
-    else:
-        contract = employee_contract
-        if openid and contract and contract.service_personnel_id:
-            _bind_employee_openid(contract.service_personnel_id, openid, bind_method="contract_sign")
-    if openid and contract:
-        db.session.commit()
+    if openid and not _get_active_debug_access(openid):
+        if customer_contract and customer_contract.customer_id:
+            _grant_contract_access(customer_contract, openid, "contract_signer", source_token=token)
+            _bind_customer_openid(customer_contract.customer_id, openid, bind_method="contract_sign")
+        elif employee_contract and employee_contract.service_personnel_id:
+            _bind_employee_openid(employee_contract.service_personnel_id, openid, bind_method="contract_sign")
+        if customer_contract or employee_contract:
+            db.session.commit()
     return flask_response
 
 
@@ -2855,11 +2903,10 @@ def customer_overview():
     ]
     pending_attendance = []
     if contract_ids:
-        attendance_contract_ids = _related_contract_ids_for_contracts(contracts)
         attendance_candidates = (
             AttendanceForm.query.options(joinedload(AttendanceForm.contract).joinedload(BaseContract.service_personnel))
             .filter(
-                AttendanceForm.contract_id.in_(attendance_contract_ids),
+                AttendanceForm.contract_id.in_(contract_ids),
                 AttendanceForm.status.in_(("employee_confirmed", "customer_signed", "synced")),
             )
             .order_by(AttendanceForm.cycle_start_date.desc())
@@ -2869,7 +2916,6 @@ def customer_overview():
             form for form in attendance_candidates
             if not _reconcile_signed_attendance_form_status(form)
             and form.status == "employee_confirmed"
-            and form.contract_id in contract_ids
             and form.customer_signature_token
             and _cycle_on_or_after_cutoff(form.cycle_start_date)
             and not _has_signed_related_attendance_form(form, attendance_candidates)
@@ -2893,7 +2939,7 @@ def customer_overview():
         payroll
         for payroll in _customer_payrolls_for_contracts(contract_ids, only_unconfirmed=True)
         if _cycle_on_or_after_cutoff(payroll.cycle_start_date)
-        and _payroll_ready_for_customer_confirmation(payroll)
+        and _payroll_ready_for_customer_confirmation(payroll, allowed_contract_ids=contract_ids)
     ]
 
     if account:
@@ -2914,9 +2960,14 @@ def customer_overview():
             },
             "todos": {
                 "contracts": [_contract_summary(c, include_customer_token=True) for c in pending_contracts],
-                "attendance_forms": [_attendance_summary(f) for f in pending_attendance],
+                "attendance_forms": [
+                    _attendance_summary(form, allowed_contract_ids=contract_ids) for form in pending_attendance
+                ],
                 "evaluations": [_contract_summary(c) for c in pending_evaluations],
-                "payrolls": [_customer_payroll_display_payload(payroll) for payroll in pending_payrolls],
+                "payrolls": [
+                    _customer_payroll_display_payload(payroll, allowed_contract_ids=contract_ids)
+                    for payroll in pending_payrolls
+                ],
             },
             "recent_contracts": [_contract_summary(c) for c in contracts[:1]],
             "active_contracts": [_contract_summary(c) for c in active_contracts],
@@ -2949,11 +3000,12 @@ def customer_contract_detail(contract_id):
     openid = _get_openid_from_request()
     account = _get_account(openid)
     contract = _contract_visible_to_customer_openid(contract_id, openid, account.customer_id if account else None)
-    db.session.commit()
     if not contract:
         return jsonify({"success": False, "error": "合同不存在或无权访问"}), 404
-    data = _contract_detail(contract, include_payrolls=True)
+    allowed_ids = _customer_contract_view_ids(contract, account)
+    data = _contract_detail(contract, include_payrolls=True, allowed_contract_ids=allowed_ids)
     data["customer_signing_token"] = contract.customer_signing_token
+    db.session.commit()
     return jsonify({"success": True, "contract": data})
 
 
@@ -2977,7 +3029,10 @@ def customer_attendance_forms():
 
     forms = query.order_by(AttendanceForm.cycle_start_date.desc()).all()
     db.session.commit()
-    return jsonify({"success": True, "attendance_forms": [_attendance_summary(f) for f in forms]})
+    return jsonify({
+        "success": True,
+        "attendance_forms": [_attendance_summary(form, allowed_contract_ids=contract_ids) for form in forms],
+    })
 
 
 @miniapp_bp.route("/customer/payroll/current", methods=["GET"])
@@ -2997,112 +3052,76 @@ def customer_current_payroll():
             return jsonify({"success": False, "error": "合同ID格式不正确"}), 400
     context_year = request.args.get("year", type=int)
     context_month = request.args.get("month", type=int)
-    if context_month and (context_month < 1 or context_month > 12):
+    if request.args.get("month") and (context_month is None or not 1 <= context_month <= 12):
         return jsonify({"success": False, "error": "月份参数不正确"}), 400
-    context_contract = db.session.get(BaseContract, context_contract_id) if context_contract_id else None
-    if context_contract_id and not context_contract:
-        return jsonify({"success": False, "error": "合同不存在或无权访问"}), 404
+    if request.args.get("year") and (context_year is None or not 1 <= context_year < date.max.year):
+        return jsonify({"success": False, "error": "年份参数不正确"}), 400
 
+    payroll_id = None
+    if payroll_id_param:
+        try:
+            payroll_id = uuid.UUID(str(payroll_id_param))
+        except ValueError:
+            return jsonify({"success": False, "error": "工资单ID格式不正确"}), 400
+
+    account = _get_account(openid)
     if share_token:
-        payroll = EmployeePayroll.query.options(
-            joinedload(EmployeePayroll.contract).joinedload(BaseContract.service_personnel),
-            joinedload(EmployeePayroll.contract).joinedload(BaseContract.customer),
-        ).filter(
-            EmployeePayroll.customer_share_token == share_token,
-            EmployeePayroll.is_substitute_payroll.is_(False),
-        ).first()
+        payroll = _find_customer_shared_payroll(share_token, openid)
         if not payroll:
             return jsonify({"success": False, "error": "工资单链接无效或已失效"}), 404
-        if payroll_id_param:
-            try:
-                requested_payroll_id = uuid.UUID(str(payroll_id_param))
-            except ValueError:
-                return jsonify({"success": False, "error": "工资单ID格式不正确"}), 400
-            if payroll.id != requested_payroll_id:
-                current_app.logger.warning(
-                    "工资单分享令牌与工资单ID不匹配 share_token=%s token_payroll_id=%s requested_payroll_id=%s",
-                    share_token,
-                    payroll.id,
-                    requested_payroll_id,
-                )
-                return jsonify({"success": False, "error": "工资单链接参数不匹配，请重新打开最新链接"}), 400
-
-        staff_account = _get_staff_account(openid)
-        if not staff_account and payroll.contract:
-            _grant_contract_access(payroll.contract, openid, "payroll_share", source_token=share_token)
-            db.session.commit()
-        elif staff_account:
-            staff_account.last_login_at = _now()
-            db.session.commit()
-
-        if context_contract and payroll.contract and not _same_service_contract(payroll.contract, context_contract):
+        if (
+            (payroll_id and payroll_id != payroll.id)
+            or (context_contract_id and context_contract_id != payroll.contract_id)
+            or (context_year is not None and context_year != payroll.year)
+            or (context_month is not None and context_month != payroll.month)
+        ):
             return jsonify({"success": False, "error": "工资单链接参数不匹配，请重新打开最新链接"}), 400
 
+        staff_account = _get_staff_account(openid)
+        if staff_account:
+            staff_account.last_login_at = _now()
+        else:
+            _grant_contract_access(payroll.contract, openid, "payroll_share", source_token=share_token)
+
         payload = _customer_payroll_display_payload(
-            payroll,
-            contract_id=context_contract_id,
-            year=context_year,
-            month=context_month,
+            payroll, allowed_contract_ids=_customer_contract_view_ids(payroll.contract, account)
         )
         payload["share_token"] = share_token
         payload["readonly"] = bool(staff_account)
         payload["viewer_role"] = "staff" if staff_account else "customer"
         payload["source"] = "share_token"
         payload["requested_payroll_id"] = str(payroll_id_param or "")
-        return jsonify({"success": True, "payroll": payload})
-
-    account = _get_account(openid)
-    contracts = _contracts_for_customer_openid(openid, account.customer_id if account else None)
-    contract_ids = [contract.id for contract in contracts]
-    if not contract_ids:
-        return jsonify({"success": True, "payroll": None})
-
-    if payroll_id_param:
-        try:
-            payroll_id = uuid.UUID(str(payroll_id_param))
-        except ValueError:
-            return jsonify({"success": False, "error": "工资单ID格式不正确"}), 400
-        payroll = _customer_payroll_query(contract_ids).filter(EmployeePayroll.id == payroll_id).first()
-        if not payroll:
-            return jsonify({"success": False, "error": "工资单不存在或无权访问"}), 404
-        context_contract_id_for_payroll = context_contract_id if context_contract_id in contract_ids else None
-        payload = _customer_payroll_display_payload(
-            payroll,
-            contract_id=context_contract_id_for_payroll,
-            year=context_year,
-            month=context_month,
-        )
         db.session.commit()
         return jsonify({"success": True, "payroll": payload})
 
-    contract_id_param = context_contract_id_param
-    contract_id = None
-    scoped_contract_ids = contract_ids
-    if contract_id_param:
-        try:
-            contract_id = uuid.UUID(str(contract_id_param))
-        except ValueError:
-            return jsonify({"success": False, "error": "合同ID格式不正确"}), 400
-        if contract_id not in contract_ids:
-            return jsonify({"success": False, "error": "工资单不存在或无权访问"}), 404
-        scoped_contract_ids = _customer_payroll_contract_scope(contract_ids, contract_id=contract_id)
+    contracts = _contracts_for_customer_openid(openid, account.customer_id if account else None)
+    contract_ids = [contract.id for contract in contracts]
+    if context_contract_id and context_contract_id not in contract_ids:
+        return jsonify({"success": False, "error": "合同不存在或无权访问"}), 404
+    if not contract_ids:
+        return jsonify({"success": True, "payroll": None})
 
+    if payroll_id:
+        payroll = _customer_payroll_query(contract_ids).filter(EmployeePayroll.id == payroll_id).first()
+        if not payroll:
+            return jsonify({"success": False, "error": "工资单不存在或无权访问"}), 404
+        payload = _customer_payroll_display_payload(payroll, allowed_contract_ids=contract_ids)
+        db.session.commit()
+        return jsonify({"success": True, "payroll": payload})
+
+    scoped_contract_ids = _customer_payroll_contract_scope(contract_ids, contract_id=context_contract_id)
     today = date.today()
-    requested_year = request.args.get("year", type=int)
-    requested_month = request.args.get("month", type=int)
-    year = requested_year or today.year
-    month = requested_month or today.month
-    if month < 1 or month > 12:
-        return jsonify({"success": False, "error": "月份参数不正确"}), 400
+    year = context_year or today.year
+    month = context_month or today.month
 
     payroll = _latest_customer_payroll(
         scoped_contract_ids,
         year=year,
         month=month,
-        allow_fallback=not (requested_year or requested_month),
+        allow_fallback=not (context_year or context_month),
     )
     if payroll:
-        payload = _customer_payroll_display_payload(payroll)
+        payload = _customer_payroll_display_payload(payroll, allowed_contract_ids=scoped_contract_ids)
     else:
         estimate_contract = None
         candidate_contracts = [contract for contract in contracts if contract.id in scoped_contract_ids]
@@ -3125,9 +3144,11 @@ def customer_contract_payrolls(contract_id):
     if not contract:
         return jsonify({"success": False, "error": "合同不存在或无权访问"}), 404
 
-    payrolls = _customer_payrolls_for_contracts([contract.id], contract_id=contract.id)
+    allowed_ids = _customer_contract_view_ids(contract, account)
+    payrolls = _customer_payrolls_for_contracts(allowed_ids, contract_id=contract.id)
+    payload = [_customer_payroll_display_payload(payroll, allowed_contract_ids=allowed_ids) for payroll in payrolls]
     db.session.commit()
-    return jsonify({"success": True, "payrolls": [_customer_payroll_display_payload(payroll) for payroll in payrolls]})
+    return jsonify({"success": True, "payrolls": payload})
 
 
 @miniapp_bp.route("/customer/payroll/<uuid:payroll_id>/confirm", methods=["POST"])
@@ -3139,19 +3160,28 @@ def customer_confirm_payroll(payroll_id):
         return jsonify({"success": False, "error": "后台人员只能查看客户工资单，请分享给客户本人确认"}), 403
 
     account = _get_account(openid)
-    contracts = _contracts_for_customer_openid(openid, account.customer_id if account else None)
-    contract_ids = [contract.id for contract in contracts]
-    payroll = _customer_payroll_query(contract_ids).filter(EmployeePayroll.id == payroll_id).first() if contract_ids else None
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "请求参数不正确"}), 400
+    share_token = data.get("share_token") or data.get("shareToken")
+    if share_token:
+        payroll = _find_customer_shared_payroll(str(share_token).strip(), openid, payroll_id=payroll_id)
+        allowed_ids = _customer_contract_view_ids(payroll.contract, account) if payroll else set()
+    else:
+        contracts = _contracts_for_customer_openid(openid, account.customer_id if account else None)
+        allowed_ids = {contract.id for contract in contracts}
+        payroll = _customer_payroll_query(allowed_ids).filter(EmployeePayroll.id == payroll_id).first()
     if not payroll:
         return jsonify({"success": False, "error": "工资单不存在或无权访问"}), 404
-    if not _payroll_ready_for_customer_confirmation(payroll):
+    if not _payroll_ready_for_customer_confirmation(payroll, allowed_contract_ids=allowed_ids):
         return jsonify({"success": False, "error": "考勤尚未完成签署，暂不能确认应付劳务费"}), 400
 
     if not payroll.customer_confirmed_at:
         payroll.customer_confirmed_at = _now()
         payroll.customer_confirmed_openid = openid
+    payload = _payroll_payload(payroll, allowed_contract_ids=allowed_ids)
     db.session.commit()
-    return jsonify({"success": True, "payroll": _payroll_payload(payroll)})
+    return jsonify({"success": True, "payroll": payload})
 
 
 @miniapp_bp.route("/customer/contracts/<uuid:contract_id>/evaluation", methods=["GET", "POST"])
@@ -3166,12 +3196,7 @@ def customer_contract_evaluation(contract_id):
     account = _get_account(openid)
     contract = _contract_visible_to_customer_openid(contract_id, openid, account.customer_id if account else None)
     if not contract:
-        contract = BaseContract.query.options(
-            joinedload(BaseContract.customer),
-            joinedload(BaseContract.service_personnel),
-        ).filter(BaseContract.id == contract_id).first()
-    if not contract:
-        return jsonify({"success": False, "error": "合同不存在"}), 404
+        return jsonify({"success": False, "error": "合同不存在或无权访问"}), 404
 
     evaluation = MiniappContractEvaluation.query.filter_by(
         mini_openid=openid,
@@ -3207,7 +3232,6 @@ def customer_contract_evaluation(contract_id):
     evaluation.tags = tags[:12]
     evaluation.comment = comment
     evaluation.source_token = data.get("source_token") or evaluation.source_token
-    _grant_contract_access(contract, openid, "evaluation_submitter", source_token=data.get("source_token"))
     db.session.commit()
     return jsonify({"success": True, "evaluation": _evaluation_payload(evaluation)})
 
@@ -3992,78 +4016,46 @@ def employee_attendance_update(form_id):
 
 @miniapp_bp.route("/attendance/sign/<string:signature_token>", methods=["GET"])
 def miniapp_attendance_sign_detail(signature_token):
-    form = AttendanceForm.query.filter_by(customer_signature_token=signature_token).first()
+    openid = _get_openid_from_request()
+    form = _find_customer_attendance_for_signing(signature_token, openid)
     if not form:
         return jsonify({"success": False, "error": "无效的签署链接"}), 404
-    access = _grant_attendance_sign_access(form, source_token=signature_token)
+    if not attendance_sign_context_matches(form, request.args):
+        return jsonify({"success": False, "error": "考勤表与签署链接不匹配，请重新打开对应链接"}), 400
 
-    year = request.args.get("year", type=int)
-    month = request.args.get("month", type=int)
-    contract_id_param = request.args.get("contractId", type=str)
-    if year and month:
-        from backend.api.attendance_form_api import get_attendance_form_by_token
-
-        employee_token = str(form.employee_id)
-        with current_app.test_request_context(
-            f"/api/attendance-forms/by-token/{employee_token}",
-            query_string={
-                "year": year,
-                "month": month,
-                "contractId": contract_id_param or str(form.contract_id),
-            },
-        ):
-            response = get_attendance_form_by_token(employee_token)
-        flask_response = response[0] if isinstance(response, tuple) else response
-        status_code = response[1] if isinstance(response, tuple) and len(response) > 1 else getattr(flask_response, "status_code", 200)
-        payload = flask_response.get_json(silent=True) or {}
-        if status_code >= 400:
-            return jsonify({"success": False, "error": payload.get("error") or "考勤表加载失败"}), status_code
-        if access:
-            db.session.commit()
-        return jsonify(
-            {
-                "success": True,
-                "attendance_form": _prepare_attendance_display_payload(payload),
-                "auth": _attendance_sign_auth_state(form),
-            }
-        )
-
-    cycle_start = form.cycle_start_date.date() if hasattr(form.cycle_start_date, "date") else form.cycle_start_date
-    cycle_end = form.cycle_end_date.date() if hasattr(form.cycle_end_date, "date") else form.cycle_end_date
     ensure_confirmed_auto_overtime_for_response(form)
-    _, effective_start, effective_end = find_consecutive_contracts(form.employee_id, cycle_start, cycle_end)
-    result = form_to_dict(form, effective_start, effective_end)
-    if access:
+    allowed_ids = _customer_contract_view_ids(form.contract, _get_account(openid))
+    result = customer_attendance_signing_payload(form, allowed_contract_ids=allowed_ids)
+    if _grant_attendance_sign_access(form, openid, signature_token):
         db.session.commit()
     return jsonify(
         {
             "success": True,
             "attendance_form": _prepare_attendance_display_payload(result),
-            "auth": _attendance_sign_auth_state(form),
+            "auth": _attendance_sign_auth_state(form, openid),
         }
     )
 
 
 @miniapp_bp.route("/attendance/sign/<string:signature_token>/auth", methods=["POST"])
 def miniapp_attendance_sign_auth(signature_token):
-    form = AttendanceForm.query.options(joinedload(AttendanceForm.contract).joinedload(BaseContract.customer)).filter_by(
-        customer_signature_token=signature_token
-    ).first()
-    if not form:
-        return jsonify({"success": False, "error": "无效的签署链接"}), 404
-
     openid = _get_openid_from_request()
     if not openid:
         return jsonify({"success": False, "error": "请先完成微信登录"}), 401
     if _get_employee_account(openid):
         return jsonify({"success": False, "error": "员工账号不能代客户签署考勤，请分享给客户本人确认"}), 403
 
-    state = _attendance_sign_auth_state(form, openid)
-    if state["authenticated"]:
-        return jsonify({"success": True, "auth": state})
+    form = _find_customer_attendance_for_signing(signature_token, openid)
+    if not form:
+        return jsonify({"success": False, "error": "无效的签署链接"}), 404
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "请求参数不正确"}), 400
+    if not attendance_sign_context_matches(form, request.args) or not attendance_sign_context_matches(form, data):
+        return jsonify({"success": False, "error": "考勤表与签署链接不匹配，请重新打开对应链接"}), 400
 
-    _grant_attendance_sign_access(form, openid, signature_token)
-    db.session.commit()
+    if _grant_attendance_sign_access(form, openid, signature_token):
+        db.session.commit()
     return jsonify({"success": True, "auth": _attendance_sign_auth_state(form, openid)})
 
 
@@ -4075,27 +4067,21 @@ def miniapp_attendance_sign_submit(signature_token):
     if not openid:
         return jsonify({"success": False, "error": "请先完成微信登录"}), 401
 
-    employee_account = _get_employee_account(openid) if openid else None
-    if employee_account:
+    if _get_employee_account(openid):
         return jsonify({"success": False, "error": "员工账号不能代客户签署考勤，请分享给客户本人确认"}), 403
 
-    form = AttendanceForm.query.options(joinedload(AttendanceForm.contract).joinedload(BaseContract.customer)).filter_by(
-        customer_signature_token=signature_token
-    ).first()
+    form = _find_customer_attendance_for_signing(signature_token, openid)
     if not form:
         return jsonify({"success": False, "error": "无效的签署链接"}), 404
-    if form.status not in ("customer_signed", "synced") and form.contract:
-        _grant_attendance_sign_access(form, openid, signature_token)
-        db.session.flush()
 
-    response = submit_customer_signature(signature_token)
+    allowed_ids = _customer_contract_view_ids(form.contract, _get_account(openid))
+    response = submit_customer_signature(signature_token, allowed_contract_ids=allowed_ids)
     flask_response = response[0] if isinstance(response, tuple) else response
     status_code = response[1] if isinstance(response, tuple) and len(response) > 1 else getattr(flask_response, "status_code", 200)
     if status_code >= 400:
         return response
 
-    if openid and form and form.contract:
-        _grant_attendance_sign_access(form, openid, signature_token)
+    if _grant_attendance_sign_access(form, openid, signature_token):
         db.session.commit()
     return flask_response
 

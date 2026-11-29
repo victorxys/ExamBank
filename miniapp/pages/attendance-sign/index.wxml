@@ -99,11 +99,8 @@
           <view class="detail-time">{{item.timeLabel}}</view>
           <view wx:if="{{item.detailNote}}" class="detail-note">{{item.detailNote}}</view>
           <view
-            wx:if="{{item.onboardingAttendanceLink && !item.onboardingAttendanceLink.needsOnboardingTime}}"
+            wx:if="{{item.onboardingAttendanceLink.signatureToken && !item.onboardingAttendanceLink.needsOnboardingTime}}"
             class="detail-link"
-            data-year="{{item.onboardingAttendanceLink.year}}"
-            data-month="{{item.onboardingAttendanceLink.month}}"
-            data-contract-id="{{item.onboardingAttendanceLink.contractId}}"
             data-signature-token="{{item.onboardingAttendanceLink.signatureToken}}"
             catchtap="goOnboardingAttendance"
           >查看上户考勤</view>

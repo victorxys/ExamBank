@@ -138,8 +138,12 @@ module.exports = {
   customerContractPayrolls(contractId) {
     return request({ url: `/miniapp/customer/contracts/${contractId}/payrolls` });
   },
-  confirmCustomerPayroll(payrollId) {
-    return request({ url: `/miniapp/customer/payroll/${payrollId}/confirm`, method: 'POST' });
+  confirmCustomerPayroll(payrollId, shareToken = '') {
+    return request({
+      url: `/miniapp/customer/payroll/${payrollId}/confirm`,
+      method: 'POST',
+      data: shareToken ? { share_token: shareToken } : {}
+    });
   },
   staffContractList(params = {}) {
     const query = buildQuery(params);
