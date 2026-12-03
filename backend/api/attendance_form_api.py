@@ -889,7 +889,20 @@ def remove_renewal_offboarding_placeholders(form, mark_modified=True):
             continue
         for following in contracts:
             following_start = to_date_value(following.start_date)
-            if previous.id == following.id or not following_start or following_start <= previous_start:
+            if previous.id == following.id or not following_start:
+                continue
+            if is_continuous_trial_conversion(previous, following):
+                # 转正可能与试工同日起签，旧试工截止日也可能在转换前被修改。
+                # 连续服务期间的空白下户占位应清理，正式合同实际截止日仍需保留。
+                following_end = get_attendance_contract_end_date(following)
+                continuous_start = min(previous_end, following_start).isoformat()
+                continuous_end = following_end.isoformat() if following_end else None
+                for record in records:
+                    record_date = str(record.get('date') or '')[:10]
+                    if record_date >= continuous_start and (continuous_end is None or record_date < continuous_end):
+                        obsolete_dates.add(record_date)
+                continue
+            if following_start <= previous_start:
                 continue
             if 0 <= (following_start - previous_end).days <= 1:
                 obsolete_dates.add(previous_end.isoformat())
