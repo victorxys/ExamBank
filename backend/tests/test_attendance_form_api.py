@@ -211,6 +211,32 @@ def test_renewal_cleanup_keeps_offboarding_without_continuous_successor(monkeypa
     assert form.form_data['offboarding_records'] == [marker]
 
 
+def test_trial_conversion_clears_old_blank_offboarding_after_date_edit(monkeypatch):
+    form = _attendance_form_for_window_test()
+    form.status = 'draft'
+    form.cycle_start_date = datetime(2026, 11, 1)
+    form.cycle_end_date = datetime(2026, 11, 30)
+    trial = SimpleNamespace(
+        id='trial', type='nanny_trial', status='finished',
+        trial_outcome=TrialOutcome.SUCCESS,
+        start_date=datetime(2026, 11, 9), end_date=datetime(2026, 11, 16),
+    )
+    formal = form.contract
+    formal.start_date = datetime(2026, 11, 9)
+    formal.end_date = datetime(2026, 11, 30)
+    formal.status = 'active'
+    formal.termination_date = None
+    formal.is_monthly_auto_renew = True
+    formal.source_trial_contract_id = trial.id
+    blank = {'date': '2026-11-17', 'type': 'offboarding', 'endTime': '', 'hours': 0}
+    recorded = {'date': '2026-11-17', 'type': 'offboarding', 'endTime': '18:00'}
+    form.form_data['offboarding_records'] = [blank, recorded]
+    monkeypatch.setattr(attendance_form_api, '_attendance_family_contracts', lambda *_: [trial, formal])
+
+    assert attendance_form_api.remove_renewal_offboarding_placeholders(form, mark_modified=False)
+    assert form.form_data['offboarding_records'] == [recorded]
+
+
 def test_bill_beautify_attendance_preserves_hours_and_three_decimal_days(monkeypatch):
     bill = SimpleNamespace(
         actual_work_days=Decimal("26.000"),
